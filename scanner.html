@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>サンエー スマホ棚卸 v2</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  body { font-family: -apple-system, sans-serif; background: #1a1a2e; color: #fff; min-height: 100vh; }
+  .screen { padding: 16px; max-width: 480px; margin: 0 auto; }
+  h1 { font-size: 18px; text-align: center; padding: 12px 0; }
+  label { display: block; font-size: 14px; margin: 14px 0 6px; color: #aab; }
+  .btn-row { display: flex; gap: 8px; }
+  .btn-row button { flex: 1; padding: 16px 4px; font-size: 15px; border: 2px solid #445; border-radius: 10px; background: #232342; color: #fff; }
+  .btn-row button.on { background: #2e7d32; border-color: #4caf50; font-weight: bold; }
+  input[type=text], input[type=tel] { width: 100%; padding: 14px; font-size: 18px; border-radius: 10px; border: 2px solid #445; background: #232342; color: #fff; }
+  .go { width: 100%; margin-top: 22px; padding: 18px; font-size: 18px; font-weight: bold; background: #1976d2; color: #fff; border: none; border-radius: 12px; }
+  #connWarn { color: #ff8a65; font-size: 13px; padding-top: 10px; text-align: center; }
+  #scanScreen { display: none; }
+  .statusbar { display: flex; justify-content: space-between; align-items: center; padding: 8px 4px; font-size: 13px; color: #aab; }
+  .statusbar b { color: #fff; font-size: 15px; }
+  #reader { width: 100%; border-radius: 12px; overflow: hidden; background: #000; }
+  .counter { text-align: center; padding: 10px; }
+  .counter .num { font-size: 40px; font-weight: bold; color: #4caf50; }
+  .counter .sub { font-size: 13px; color: #aab; }
+  #lastTag { text-align: center; font-size: 17px; padding: 6px; min-height: 30px; color: #ffd54f; word-break: break-all; }
+  .ctrl { display: flex; gap: 8px; margin-top: 10px; }
+  .ctrl button { flex: 1; padding: 14px 4px; font-size: 14px; border: none; border-radius: 10px; color: #fff; }
+  .undo { background: #c62828; }
+  .map { background: #6a1b9a; }
+  #pending { text-align: center; font-size: 12px; color: #ff8a65; padding: 6px; min-height: 20px; }
+  .flash { animation: flashAnim 0.25s; }
+  @keyframes flashAnim { 0% { background: #2e7d32; } 100% { background: #1a1a2e; } }
+</style>
+</head>
+<body>
+
+<!-- ===== 設定画面 ===== -->
+<div class="screen" id="setupScreen">
+  <h1>サンエー スマホ棚卸 v2</h1>
+
+  <label>店番</label>
+  <div class="btn-row" id="storeBtns">
+    <button data-v="1">1:ALETTA</button>
+    <button data-v="2">2:本社</button>
+    <button data-v="4">4:事務所</button>
+  </div>
+
+  <label>地図番（紙の場所番号をそのまま入力）</label>
+  <input type="tel" id="mapNo" placeholder="例: 101">
+
+  <label>担当者（名前）</label>
+  <input type="text" id="staff" placeholder="例: 中村">
+
+  <button class="go" onclick="startScan()">スキャン開始 ▶</button>
+  <div id="connWarn"></div>
+</div>
+
+<!-- ===== スキャン画面 ===== -->
+<div class="screen" id="scanScreen">
+  <div class="statusbar">
+    <span>店番 <b id="sbStore">-</b></span>
+    <span>地図番 <b id="sbMap">-</b></span>
+    <span><b id="sbStaff">-</b></span>
+  </div>
+
+  <div id="reader"></div>
+
+  <div class="counter">
+    <div class="num" id="seqNum">0</div>
+    <div class="sub">本日の読取件数（この端末）</div>
+  </div>
+  <div id="lastTag">タグをカメラにかざしてください</div>
+  <div id="pending"></div>
+
+  <div class="ctrl">
+    <button class="undo" onclick="undoLast()">直前取消</button>
+    <button class="map" onclick="changeMap()">地図番変更</button>
+  </div>
+</div>
+
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script>
+// ============ 接続設定（配布リンクの # から自動取得） ============
+// 配布URL例: https://xxxx.github.io/.../scanner.html#gas=https://script.google.com/macros/s/XXXX/exec&token=SANEI2607
+(function initConn() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (h.get('gas')) localStorage.setItem('inv_gas', h.get('gas'));
+  if (h.get('token')) localStorage.setItem('inv_token', h.get('token'));
+})();
+const GAS_URL = localStorage.getItem('inv_gas') || '';
+const TOKEN = localStorage.getItem('inv_token') || '';
+if (!GAS_URL) {
+  document.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('connWarn').textContent =
+      '⚠ 接続設定がありません。Chatで配布された正式リンクから開いてください。';
+  });
+}
+
+// ================= 状態管理 =================
+let store = '', mapNo = '', staff = '';
+let seq = Number(localStorage.getItem('inv_seq') || 0);
+let queue = JSON.parse(localStorage.getItem('inv_queue') || '[]');
+let lastCode = '', lastTime = 0, lastRecord = null;
+const deviceId = (() => {
+  let d = localStorage.getItem('inv_device');
+  if (!d) { d = 'DV' + Math.random().toString(36).slice(2, 8).toUpperCase(); localStorage.setItem('inv_device', d); }
+  return d;
+})();
+
+// ================= 設定画面 =================
+document.addEventListener('DOMContentLoaded', () => {
+  document.querySelectorAll('#storeBtns button').forEach(b => {
+    b.onclick = () => {
+      document.querySelectorAll('#storeBtns button').forEach(x => x.classList.remove('on'));
+      b.classList.add('on');
+      store = b.dataset.v;
+    };
+  });
+});
+
+function startScan() {
+  mapNo = document.getElementById('mapNo').value.trim();
+  staff = document.getElementById('staff').value.trim();
+  if (!store || !mapNo || !staff) { alert('店番・地図番・担当者をすべて入力してください'); return; }
+  if (!GAS_URL) { alert('接続設定がありません。Chatで配布された正式リンクから開き直してください。'); return; }
+  document.getElementById('setupScreen').style.display = 'none';
+  document.getElementById('scanScreen').style.display = 'block';
+  document.getElementById('sbStore').textContent = store;
+  document.getElementById('sbMap').textContent = mapNo;
+  document.getElementById('sbStaff').textContent = staff;
+  document.getElementById('seqNum').textContent = seq;
+  initCamera();
+  setInterval(flushQueue, 5000);
+}
+
+// ================= カメラ（Code128連続読取） =================
+function initCamera() {
+  const scanner = new Html5Qrcode('reader', {
+    formatsToSupport: [Html5QrcodeSupportedFormats.CODE_128]
+  });
+  scanner.start(
+    { facingMode: 'environment' },
+    { fps: 10, qrbox: { width: 280, height: 120 } },
+    onScan,
+    () => {}
+  ).catch(err => {
+    // 失敗時は原因を画面に表示（診断しやすく）
+    document.getElementById('lastTag').textContent = 'カメラ起動失敗: ' + (err && err.message ? err.message : err);
+  });
+}
+
+function onScan(text) {
+  const now = Date.now();
+  if (text === lastCode && now - lastTime < 2500) return;
+  lastCode = text; lastTime = now;
+
+  seq += 1;
+  localStorage.setItem('inv_seq', seq);
+  const rec = {
+    seq: seq,
+    datetime: new Date().toISOString(),
+    store: store, map: mapNo, tag: text,
+    qty: 1, staff: staff, status: '有効', device: deviceId
+  };
+  lastRecord = rec;
+  queue.push(rec);
+  persistQueue();
+
+  beep(880, 0.12);
+  document.body.classList.remove('flash'); void document.body.offsetWidth;
+  document.body.classList.add('flash');
+  document.getElementById('seqNum').textContent = seq;
+  document.getElementById('lastTag').textContent = '✓ ' + text;
+  flushQueue();
+}
+
+// ================= 直前取消・地図番変更 =================
+function undoLast() {
+  if (!lastRecord) { alert('取消できる読取がありません'); return; }
+  const cancel = Object.assign({}, lastRecord, {
+    datetime: new Date().toISOString(), qty: -1, status: '取消'
+  });
+  queue.push(cancel);
+  persistQueue();
+  beep(330, 0.25);
+  document.getElementById('lastTag').textContent = '↩ 取消: ' + lastRecord.tag;
+  lastRecord = null;
+  flushQueue();
+}
+
+function changeMap() {
+  const m = prompt('新しい地図番を入力', mapNo);
+  if (m && m.trim()) { mapNo = m.trim(); document.getElementById('sbMap').textContent = mapNo; }
+}
+
+// ================= 送信（fetch → GAS doPost・オフライン耐性） =================
+let sending = false;
+function flushQueue() {
+  if (sending || queue.length === 0 || !GAS_URL) return;
+  sending = true;
+  const batch = queue.slice();
+  fetch(GAS_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' }, // simple request＝CORS事前確認を回避
+    body: JSON.stringify({ token: TOKEN, records: batch })
+  })
+  .then(res => res.json())
+  .then(j => {
+    if (j && j.ok) {
+      queue = queue.slice(batch.length);
+      persistQueue();
+    }
+    sending = false;
+    updatePending();
+  })
+  .catch(() => { sending = false; updatePending(); }); // 失敗→保持、5秒後に自動再送
+}
+function persistQueue() { localStorage.setItem('inv_queue', JSON.stringify(queue)); updatePending(); }
+function updatePending() {
+  document.getElementById('pending').textContent =
+    queue.length > 0 ? '未送信 ' + queue.length + '件（電波回復後に自動送信）' : '';
+}
+
+// ================= 効果音 =================
+let audioCtx;
+function beep(freq, dur) {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = freq; o.connect(g); g.connect(audioCtx.destination);
+    g.gain.setValueAtTime(0.3, audioCtx.currentTime);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) {}
+}
+</script>
+</body>
+</html>
